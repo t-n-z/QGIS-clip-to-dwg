@@ -3,8 +3,8 @@ name=Clip to DWG
 qgisMinimumVersion=3.4
 qgisMaximumVersion=4.99
 description=Click or click-drag a box on the map to clip the ticked vector layers and export them as a single DWG file.
-about=After clicking the toolbar button, either click two opposite corners on the map or click-drag a box. A pre-flight list then shows exactly which layers are going in, their geometry, how many features fall inside the box and what each will produce, with tick boxes to narrow the set. The chosen layers are clipped at the box extents and saved as a single DWG. Polygon fill patterns are exported as DWG HATCH entities with their opacity preserved; fully transparent hatches are dropped. Layers are written bottom-of-panel first so the top of the Layers panel ends up on top in CAD. All other entities use ByLayer colour, linetype and lineweight so appearance can be controlled in the CAD layer manager. Requires the free ODA File Converter from the Open Design Alliance for the final DXF to DWG conversion; the plugin will prompt for its executable path on first run and explain how to obtain it.
-version=1.1.0
+about=After clicking the toolbar button, either click two opposite corners on the map or click-drag a box. A pre-flight list then shows exactly which layers are going in, their geometry, how many features fall inside the box and what each will produce, with tick boxes to narrow the set. The chosen layers are clipped at the box extents and saved as a single DWG. Polygon fill patterns are exported as DWG HATCH entities with their opacity preserved; fully transparent hatches are dropped. Layers are written bottom-of-panel first so the top of the Layers panel ends up on top in CAD. Polygon outlines take their fill's colour and each CAD layer takes the colour its objects share, with objects ByLayer so appearance can be controlled in the CAD layer manager; an option keeps each object's own QGIS colour and transparency instead. Requires the free ODA File Converter from the Open Design Alliance for the final DXF to DWG conversion; the plugin will prompt for its executable path on first run and explain how to obtain it.
+version=1.2.0
 author=Tom M (CDSS)
 email=qgis@cdss.co.nz
 tracker=https://github.com/t-n-z/QGIS-clip-to-dwg/issues
@@ -16,6 +16,16 @@ experimental=False
 deprecated=False
 tags=vector,dwg,dxf,cad,export,clip,autocad,oda,hatch,civil,surveying,12d
 changelog=
+    1.2.0
+      - FIXED: one invalid polygon in a layer (a self-intersecting ring, for
+        example) emptied that whole layer from the export. Each layer is now
+        repaired before it is clipped.
+      - NEW: colours. Polygon outlines take their polygon's fill colour (they
+        had no colour of their own), and each CAD layer takes the colour its
+        objects share instead of coming out red; a layer of mixed colours is
+        white.
+      - NEW: pre-flight option "Keep each object's QGIS colour and
+        transparency" (remembered). Off keeps objects ByLayer, as before.
     1.1.0
       - FIXED: layers inside a group set to "Render Layers as a Group" were left
         out of the export with no warning, so the DWG could come out holding only

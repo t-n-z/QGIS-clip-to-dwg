@@ -23,9 +23,12 @@ CAD tools.
   ends up on top in CAD.
 - Polygon fill patterns are written as DWG `HATCH` entities, with their
   opacity preserved.
-- All other entities (lines, polylines, points, text) are written with
-  **ByLayer** color, linetype, and lineweight so you can control appearance
-  in the CAD layer manager.
+- Polygon outlines take their polygon's **fill colour**, and each CAD layer
+  takes the **colour its objects share** (a layer of mixed colours is white).
+  Objects are written **ByLayer** (colour, linetype, lineweight) so you can
+  control appearance in the CAD layer manager.
+- Or tick **"Keep each object's QGIS colour and transparency"** in the
+  pre-flight to give every object its own QGIS colour instead.
 - Fully transparent hatches are dropped automatically.
 
 ## Requirements
@@ -144,6 +147,30 @@ Pull requests welcome.
 
 ### 1.2.0
 
+**Fixed: one invalid polygon emptied its whole layer.**
+
+A single invalid feature (a self-intersecting ring, for example) made QGIS's
+clip stop at that feature, so the layer came out of the export with nothing in
+it. Each layer is now narrowed to the features near the box, repaired with
+*Fix geometries* (points are left as they are), and only then clipped.
+
+**New: colours.**
+
+- Polygon outlines now take their **polygon's fill colour**, opaque, including
+  data-defined fills. Unfilled polygons use their stroke colour. Outlines used
+  to have no colour of their own.
+- Each **CAD layer takes the colour its objects share** - hatches and point
+  symbols included - and the objects are ByLayer. A layer of mixed colours is
+  white (7). QGIS's DXF writer used to make every layer red. True colours are
+  written to the layer record and survive the ODA conversion to DWG.
+- New pre-flight tick box **"Keep each object's QGIS colour and
+  transparency"**, remembered between runs. Off (the default) is the ByLayer
+  behaviour above.
+- Linetype, lineweight and widths stay ByLayer / 0 either way, and hatches are
+  never recoloured.
+
+### 1.1.0 - QGIS 4 / Qt6
+
 **Now runs on QGIS 4 / Qt6.**
 
 Every Qt and QGIS enum is written in the scoped form
@@ -178,7 +205,7 @@ Two genuine Qt6 bugs found on the way, both of which would have shipped:
   `shell=False`, path chosen by the user through a file dialog and
   existence-checked before launch, so nothing is shell-interpreted.
 
-### 1.1.0
+### 1.1.0 - layer groups and pre-flight
 
 **Fixed: whole groups of layers could be left out of the export, silently.**
 

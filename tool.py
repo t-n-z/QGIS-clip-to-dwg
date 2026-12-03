@@ -21,8 +21,8 @@ import subprocess
 from qgis.PyQt.QtCore import Qt, QSettings, QFile, QIODevice
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (
-    QAction, QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog,
-    QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget,
+    QAction, QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox,
+    QFileDialog, QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout,
 )
 
@@ -31,6 +31,11 @@ from qgis.core import (
     QgsRectangle,
     QgsGeometry,
     QgsFeature,
+    QgsFeatureRequest,
+    QgsField,
+    QgsLineSymbol,
+    QgsProperty,
+    QgsSingleSymbolRenderer,
     QgsVectorLayer,
     QgsWkbTypes,
     QgsMapLayer,
@@ -51,6 +56,19 @@ from . import preflight
 
 PLUGIN_NAME = "Clip to DWG"
 SETTINGS_ODA_PATH = "ClipToDwg/oda_converter_path"
+SETTINGS_KEEP = "ClipToDwg/keep_colours"
+EDGE_FIELD = "clip_dwg_edge"      # per-feature edge colour, "r,g,b"
+
+
+def _string_field(name):
+    """A string QgsField: QMetaType on QGIS 3.38+ / 4, QVariant before
+    (same value, 10, if an older sip accepts the QMetaType enum anyway)."""
+    try:
+        from qgis.PyQt.QtCore import QMetaType
+        return QgsField(name, QMetaType.Type.QString)
+    except (AttributeError, TypeError):
+        from qgis.PyQt.QtCore import QVariant
+        return QgsField(name, QVariant.String)
 
 
 # ----------------------------------------------------------------------------
@@ -122,6 +140,17 @@ class PreflightDialog(QDialog):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         lay.addWidget(self.summary)
+
+        self.keep = QCheckBox(
+            "Keep each object's QGIS colour and transparency "
+            "(off: lines and points ByLayer)")
+        self.keep.setToolTip(
+            "Polygon edges take their fill colour. A CAD layer whose objects "
+            "all share one colour gets that colour, its objects ByLayer; "
+            "otherwise the layer is white.")
+        self.keep.setChecked(QSettings().value(SETTINGS_KEEP, False,
+                                               type=bool))
+        lay.addWidget(self.keep)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -408,6 +437,8 @@ class ClipToDwgTool:
             self._flash("Cancelled.", Qgis.MessageLevel.Info)
             return
         chosen = dlg.chosen()
+        keep = dlg.keep.isChecked()
+        QSettings().setValue(SETTINGS_KEEP, keep)
         if not chosen:
             self._flash("Nothing selected to export.",
                         Qgis.MessageLevel.Warning)
@@ -441,7 +472,8 @@ class ClipToDwgTool:
         # --- Synchronous: clip layers and write temp DXF -------------------
         self._report = []
         try:
-            dxf_dir = self._clip_and_write_dxf(layers, rect, project_crs)
+            dxf_dir = self._clip_and_write_dxf(layers, rect, project_crs,
+                                               keep)
         except Exception as e:
             QgsMessageLog.logMessage(
                 "Clip/DXF failed: {}".format(e), PLUGIN_NAME,
@@ -484,9 +516,10 @@ class ClipToDwgTool:
         QgsApplication.taskManager().addTask(task)
         self._flash("Exporting in background...", Qgis.MessageLevel.Info, 3)
 
-    def _clip_and_write_dxf(self, layers, extent, project_crs):
+    def _clip_and_write_dxf(self, layers, extent, project_crs, keep=False):
         """Clip layers to extent, write a DXF to a temp dir, return that dir.
 
+        keep: objects keep their QGIS colour and transparency (else ByLayer).
         Returns None if there are no features to export.
         """
         # Build an overlay layer holding the bbox polygon in project CRS.
@@ -516,6 +549,7 @@ class ClipToDwgTool:
                     lyr.geometryType()
                     == QgsWkbTypes.GeometryType.PolygonGeometry
                 )
+                sub = self._subset(lyr, extent, project_crs)
 
                 # Pass 1: clip the layer normally. For polygons this gives
                 # the fill source for HATCH entities; outline strokes will
@@ -524,7 +558,7 @@ class ClipToDwgTool:
                 result = processing.run(
                     "native:clip",
                     {
-                        "INPUT": lyr,
+                        "INPUT": sub,
                         "OVERLAY": bbox_layer,
                         "OUTPUT": "memory:",
                     },
@@ -555,43 +589,30 @@ class ClipToDwgTool:
                 # Pass 2 (polygons only): convert polygon boundaries to
                 # lines first, then clip. Polygons that cross the bbox
                 # produce open polylines that stop at the bbox edge
-                # instead of closing along it.
-                #
-                # Pre-filter the source by bbox-intersection using a
-                # spatial index (extractbylocation) so polygonstolines
-                # only processes nearby polygons instead of every
-                # polygon in the layer. Big speedup on wide-area layers.
-                if is_polygon:
+                # instead of closing along it. Each edge line is drawn in
+                # its polygon's fill colour (EDGE_FIELD, see _edge_renderer).
+                if is_polygon and sub.featureCount() > 0:
                     try:
-                        subset_result = processing.run(
-                            "native:extractbylocation",
+                        self._add_edge_colours(lyr, sub)
+                        lines_result = processing.run(
+                            "native:polygonstolines",
+                            {"INPUT": sub, "OUTPUT": "memory:"},
+                        )
+                        lines_layer = lines_result["OUTPUT"]
+                        clipped_lines_result = processing.run(
+                            "native:clip",
                             {
-                                "INPUT": lyr,
-                                "INTERSECT": bbox_layer,
-                                "PREDICATE": [0],
+                                "INPUT": lines_layer,
+                                "OVERLAY": bbox_layer,
                                 "OUTPUT": "memory:",
                             },
                         )
-                        subset_layer = subset_result["OUTPUT"]
-                        if subset_layer.featureCount() > 0:
-                            lines_result = processing.run(
-                                "native:polygonstolines",
-                                {"INPUT": subset_layer, "OUTPUT": "memory:"},
-                            )
-                            lines_layer = lines_result["OUTPUT"]
-                            clipped_lines_result = processing.run(
-                                "native:clip",
-                                {
-                                    "INPUT": lines_layer,
-                                    "OVERLAY": bbox_layer,
-                                    "OUTPUT": "memory:",
-                                },
-                            )
-                            clipped_lines = clipped_lines_result["OUTPUT"]
-                            if clipped_lines.featureCount() > 0:
-                                clipped_lines.setName(lyr.name())
-                                entry["out"] += clipped_lines.featureCount()
-                                entry["layers"].append(clipped_lines)
+                        clipped_lines = clipped_lines_result["OUTPUT"]
+                        if clipped_lines.featureCount() > 0:
+                            clipped_lines.setName(lyr.name())
+                            clipped_lines.setRenderer(self._edge_renderer())
+                            entry["out"] += clipped_lines.featureCount()
+                            entry["layers"].append(clipped_lines)
                     except Exception as e:
                         entry["error"] = "boundary lines failed: {}".format(e)
                         QgsMessageLog.logMessage(
@@ -665,14 +686,53 @@ class ClipToDwgTool:
             )
 
         try:
-            self._force_bylayer(dxf_path)
+            self._set_colours(dxf_path, keep)
         except Exception as e:
             QgsMessageLog.logMessage(
-                "ByLayer scrub failed: {}".format(e),
+                "Colour / ByLayer pass failed: {}".format(e),
                 PLUGIN_NAME, Qgis.MessageLevel.Warning,
             )
 
         return tmpdir
+
+    def _subset(self, lyr, extent, project_crs):
+        """The layer's features near the box as a memory layer, geometry
+        made valid.
+
+        Processing stops at the first invalid geometry, so one self-touching
+        polygon used to drop the whole layer from the DWG (a catchments layer,
+        2026-11-13: only the low-point triangles came out). The bbox filter
+        keeps the fix and both clips off far-away features.
+        """
+        sub = lyr.materialize(QgsFeatureRequest().setFilterRect(
+            preflight.layer_box(lyr, extent, project_crs)))
+        if (sub.featureCount() == 0 or lyr.geometryType()
+                == QgsWkbTypes.GeometryType.PointGeometry):
+            return sub
+        return processing.run("native:fixgeometries",
+                              {"INPUT": sub, "OUTPUT": "memory:"})["OUTPUT"]
+
+    def _add_edge_colours(self, lyr, sub):
+        """EDGE_FIELD on `sub` = each polygon's fill colour as `lyr` draws
+        it; carried onto the edge lines by polygonstolines."""
+        pr = sub.dataProvider()
+        pr.addAttributes([_string_field(EDGE_FIELD)])
+        sub.updateFields()
+        idx = sub.fields().indexOf(EDGE_FIELD)
+        pr.changeAttributeValues(
+            {fid: {idx: c}
+             for fid, c in preflight.edge_colours(lyr, sub).items()})
+
+    @staticmethod
+    def _edge_renderer():
+        """Plain line, colour from EDGE_FIELD (black where it is empty)."""
+        sym = QgsLineSymbol.createSimple({"color": "0,0,0"})
+        sl = sym.symbolLayer(0)
+        key = getattr(sl, "PropertyStrokeColor", None)       # QGIS 3
+        if key is None:
+            key = sl.Property.StrokeColor                    # QGIS 3.36+ / 4
+        sl.setDataDefinedProperty(key, QgsProperty.fromField(EDGE_FIELD))
+        return QgsSingleSymbolRenderer(sym)
 
     def _disable_polygon_stroke(self, renderer):
         """Suppress outline strokes on polygon fill symbol layers so the
@@ -758,72 +818,128 @@ class ClipToDwgTool:
         with open(dxf_path, "wb") as fh:
             fh.write(newline.join(out))
 
-    def _force_bylayer(self, dxf_path):
-        """Strip per-entity color/linetype/lineweight overrides in ENTITIES
-        and BLOCKS sections so non-hatch entities default to ByLayer.
-        HATCH entities are left untouched so fill colour, pattern, and
-        transparency (group code 440) survive. Polyline width codes are
-        also stripped so polylines render at width 0.
+    def _set_colours(self, dxf_path, keep):
+        """Colour pass over the DXF QgsDxfExport wrote.
+
+        Non-hatch entities in ENTITIES and BLOCKS always lose linetype (6),
+        lineweight (370) and polyline widths, so they draw ByLayer at width
+        0. Their colour (62/420/430) and transparency (440) go too, to
+        ByLayer - unless `keep` and the objects on their CAD layer are not
+        all one colour. HATCH entities are never touched: fill colour,
+        pattern and transparency survive either way.
+
+        Each CAD layer's own colour (2026-11-13): the one colour all its
+        objects share (hatches and marker-block contents included), else
+        white (7). QgsDxfExport gives every layer red (1), which with ByLayer
+        objects turned the whole drawing red.
         """
-        # Group codes scrubbed from non-hatch entities:
-        # 62 color index, 420 true color, 430 color name,
-        # 440 transparency, 6 linetype, 370 lineweight
-        scrub = {"62", "420", "430", "440", "6", "370"}
-        keep_types = {"HATCH"}
-        # Type-specific scrub: codes whose meaning depends on entity type.
-        # LWPOLYLINE: 43 constant width, 40 start width, 41 end width.
-        # POLYLINE: 40 start width, 41 end width (per vertex via VERTEX).
-        # VERTEX (sub-entity of POLYLINE): 40 start width, 41 end width.
-        type_specific_scrub = {
-            "LWPOLYLINE": {"43", "40", "41"},
-            "POLYLINE": {"40", "41"},
-            "VERTEX": {"40", "41"},
-        }
+        colour_codes = {"62", "420", "430", "440"}
+        style_codes = {"6", "370"}
+        width_codes = {"LWPOLYLINE": {"43", "40", "41"},
+                       "POLYLINE": {"40", "41"}, "VERTEX": {"40", "41"}}
 
         with open(dxf_path, "rb") as fh:
             raw = fh.read()
         newline = b"\r\n" if b"\r\n" in raw else b"\n"
         lines = raw.split(newline)
+        pairs = [(lines[i].strip().decode("ascii", errors="replace"),
+                  lines[i + 1].strip().decode("ascii", errors="replace"))
+                 for i in range(0, len(lines) - 1, 2)]
+
+        # Records = entities in ENTITIES / BLOCKS, and LAYER table entries.
+        # owner[k] = the record pair k belongs to (None outside them).
+        recs, owner = [], [None] * len(pairs)
+        sec, pending, cur, blk = None, False, None, None
+        for k, (code, val) in enumerate(pairs):
+            if code == "0":
+                cur = None
+                if val == "SECTION":
+                    pending = True
+                elif val == "ENDSEC":
+                    sec = None
+                elif sec in ("ENTITIES", "BLOCKS") or (
+                        sec == "TABLES" and val == "LAYER"):
+                    if val == "ENDBLK":
+                        blk = None
+                    cur = {"type": val, "sec": sec, "block": blk}
+                    recs.append(cur)
+            elif pending and code == "2":
+                sec, pending = val, False
+            elif cur is not None:
+                if code == "8":
+                    cur.setdefault("layer", val)
+                elif code in ("62", "420"):
+                    cur.setdefault(code, val)
+                elif code == "2" and cur["type"] in ("BLOCK", "INSERT",
+                                                     "LAYER"):
+                    cur.setdefault("name", val)
+                    if cur["type"] == "BLOCK":
+                        blk = val
+            owner[k] = cur
+
+        def colour(r):
+            if "420" in r:
+                return ("420", r["420"])
+            aci = r.get("62", "256").lstrip("-")
+            return None if aci in ("0", "256") else ("62", aci)
+
+        users = {}      # block name -> layers its INSERTs sit on
+        for r in recs:
+            if r["type"] == "INSERT" and "name" in r:
+                users.setdefault(r["name"], set()).add(r.get("layer", "0"))
+
+        def layers_of(r):
+            # block contents on layer 0 draw on their insert's layer
+            if r["sec"] == "BLOCKS" and r.get("layer", "0") == "0":
+                return users.get(r["block"], set())
+            return {r["layer"]} if "layer" in r else set()
+
+        seen = {}
+        for r in recs:
+            c = colour(r)
+            if c is not None and r["type"] != "LAYER":
+                for name in layers_of(r):
+                    seen.setdefault(name, set()).add(c)
+        uniform = {n: next(iter(s)) for n, s in seen.items() if len(s) == 1}
+
+        drops = {}
+        for r in recs:
+            if r["type"] == "LAYER":
+                d = {"62", "420"}            # rewritten below
+            elif r["type"] in ("HATCH", "BLOCK", "ENDBLK"):
+                d = set()
+            else:
+                d = style_codes | width_codes.get(r["type"], set())
+                ls = layers_of(r)
+                if not keep or (ls and all(n in uniform for n in ls)):
+                    d = d | colour_codes
+            drops[id(r)] = d
+
+        def layer_colour(r):
+            sign = "-" if r.get("62", "").startswith("-") else ""   # off
+            c = uniform.get(r.get("name"))
+            if c is not None and c[0] == "62":
+                return [b"62", (sign + c[1]).encode("ascii")]
+            out = [b"62", (sign + "7").encode("ascii")]
+            if c is not None:
+                try:
+                    rgb = int(c[1]) & 0xFFFFFF
+                except ValueError:
+                    rgb = 0
+                if rgb not in (0, 0xFFFFFF):    # black / white = 7
+                    out += [b"420", str(rgb).encode("ascii")]
+            return out
 
         out = []
-        section_pending = False
-        in_scrub_section = False
-        current_entity = None
-
-        i = 0
-        n = len(lines)
-        while i < n - 1:
-            code = lines[i].strip().decode("ascii", errors="replace")
-            value = lines[i + 1].strip().decode("ascii", errors="replace")
-
-            if code == "0" and value == "SECTION":
-                section_pending = True
-                current_entity = None
-            elif section_pending and code == "2":
-                in_scrub_section = value in ("ENTITIES", "BLOCKS")
-                section_pending = False
-            elif code == "0" and value == "ENDSEC":
-                in_scrub_section = False
-                current_entity = None
-            elif code == "0" and in_scrub_section:
-                current_entity = value
-
-            if in_scrub_section and current_entity not in keep_types:
-                if code in scrub:
-                    i += 2
-                    continue
-                extra = type_specific_scrub.get(current_entity)
-                if extra and code in extra:
-                    i += 2
-                    continue
-
-            out.append(lines[i])
-            out.append(lines[i + 1])
-            i += 2
-
-        # Trailing line if odd count
-        if i == n - 1:
-            out.append(lines[i])
+        for k, (code, _) in enumerate(pairs):
+            r = owner[k]
+            if r is not None and code in drops[id(r)]:
+                if r["type"] == "LAYER" and code == "62":
+                    out += layer_colour(r)
+                continue
+            out += [lines[2 * k], lines[2 * k + 1]]
+        if len(lines) % 2:
+            out.append(lines[-1])
 
         with open(dxf_path, "wb") as fh:
             fh.write(newline.join(out))

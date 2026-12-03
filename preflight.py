@@ -34,7 +34,10 @@ from qgis.PyQt.QtCore import Qt
 from qgis.core import (
     Qgis,
     QgsCoordinateTransform,
+    QgsExpressionContext,
+    QgsExpressionContextUtils,
     QgsFeatureRequest,
+    QgsFillSymbolLayer,
     QgsMapLayer,
     QgsMessageLog,
     QgsProject,
@@ -140,22 +143,110 @@ def symbol_layers(renderer):
         note("renderer.symbols()", exc)
         return False, out
     for symbol in symbols:
-        if symbol is None:
-            continue
-        try:
-            count = symbol.symbolLayerCount()
-        except API_MISS as exc:
-            note("symbol.symbolLayerCount()", exc)
-            continue
-        for i in range(count):
-            try:
-                sl = symbol.symbolLayer(i)
-            except API_MISS as exc:
-                note("symbol.symbolLayer({})".format(i), exc)
-                continue
-            if sl is not None:
-                out.append(sl)
+        out += layers_of(symbol)
     return True, out
+
+
+def layers_of(symbol):
+    """The symbol layers of one symbol, in drawing order."""
+    out = []
+    if symbol is None:
+        return out
+    try:
+        count = symbol.symbolLayerCount()
+    except API_MISS as exc:
+        note("symbol.symbolLayerCount()", exc)
+        return out
+    for i in range(count):
+        try:
+            sl = symbol.symbolLayer(i)
+        except API_MISS as exc:
+            note("symbol.symbolLayer({})".format(i), exc)
+            continue
+        if sl is not None:
+            out.append(sl)
+    return out
+
+
+def _dd_colour(sl, name, base, ectx):
+    """`base`, or the symbol layer's data-defined colour `name` ("FillColor"
+    / "StrokeColor") evaluated for the feature set in `ectx` - the same value
+    QgsDxfExport writes for a hatch."""
+    key = getattr(sl, "Property" + name, None)            # QGIS 3
+    if key is None:                                       # QGIS 3.36+ / 4
+        key = getattr(getattr(sl, "Property", None), name, None)
+    try:
+        props = sl.dataDefinedProperties()
+        if key is not None and props.isActive(key):
+            colour, ok = props.valueAsColor(key, ectx, base)
+            if ok and colour.isValid():
+                return colour
+    except API_MISS as exc:
+        note("data-defined {} for edge colour".format(name), exc)
+    return base
+
+
+def edge_colour(symbols, ectx):
+    """The colour a polygon's edge line takes in CAD (2026-11-13: "the
+    object's fill colour"): the first visible fill among the feature's
+    symbols, data-defined colour included; an unfilled polygon falls back to
+    its first visible stroke. Opaque. None when nothing paints."""
+    # isinstance, not hasattr: every QgsSymbolLayer has fillColor() and
+    # strokeColor(), returning an invalid (black) colour where unused.
+    stroke = None
+    for symbol in symbols or []:
+        for sl in layers_of(symbol):
+            if not symbol_layer_enabled(sl):
+                continue
+            try:
+                if isinstance(sl, QgsFillSymbolLayer):
+                    brush = getattr(sl, "brushStyle", None)
+                    if brush is None or brush() != Qt.BrushStyle.NoBrush:
+                        base = sl.fillColor()
+                        c = _dd_colour(sl, "FillColor", base if base.isValid()
+                                       else sl.color(), ectx)
+                        if c.isValid() and c.alpha() > 0:
+                            c.setAlpha(255)
+                            return c
+                    get = sl.strokeColor
+                    pen = getattr(sl, "strokeStyle", None)
+                else:
+                    get, pen = sl.color, getattr(sl, "penStyle", None)
+                if stroke is None and (pen is None
+                                       or pen() != Qt.PenStyle.NoPen):
+                    c = _dd_colour(sl, "StrokeColor", get(), ectx)
+                    if c.isValid() and c.alpha() > 0:
+                        stroke = c
+            except API_MISS as exc:
+                note("edge colour from symbol layer", exc)
+    if stroke is not None:
+        stroke.setAlpha(255)
+    return stroke
+
+
+def edge_colours(layer, feats):
+    """{feature id: "r,g,b"} - edge_colour() of every feature of `feats`
+    (a copy of `layer`'s features, same fields), drawn by `layer`'s own
+    renderer, so categorised / rule-based / data-defined styles all count."""
+    renderer = layer.renderer()
+    if renderer is None:
+        return {}
+    renderer = renderer.clone()
+    ctx = QgsRenderContext()
+    ctx.setExpressionContext(QgsExpressionContext(
+        QgsExpressionContextUtils.globalProjectLayerScopes(layer)))
+    out = {}
+    renderer.startRender(ctx, feats.fields())
+    try:
+        for f in feats.getFeatures():
+            ctx.expressionContext().setFeature(f)
+            c = edge_colour(renderer.symbolsForFeature(f, ctx),
+                            ctx.expressionContext())
+            if c is not None:
+                out[f.id()] = "{},{},{}".format(c.red(), c.green(), c.blue())
+    finally:
+        renderer.stopRender(ctx)
+    return out
 
 
 def symbol_layer_enabled(sl):
@@ -238,6 +329,16 @@ def has_visible_fill(layer):
     return False
 
 
+def layer_box(layer, rect, project_crs):
+    """The box (project CRS) as a rectangle in the layer's own CRS."""
+    if (layer.crs().isValid() and project_crs.isValid()
+            and layer.crs() != project_crs):
+        tr = QgsCoordinateTransform(project_crs, layer.crs(),
+                                    QgsProject.instance())
+        return tr.transformBoundingBox(rect)
+    return rect
+
+
 def count_in_box(layer, rect, project_crs, cap=COUNT_CAP):
     """Roughly how many features fall in the box, using the layer's index.
 
@@ -246,12 +347,7 @@ def count_in_box(layer, rect, project_crs, cap=COUNT_CAP):
     it costs nothing on an indexed source. Returns (count, capped).
     """
     try:
-        box = rect
-        if (layer.crs().isValid() and project_crs.isValid()
-                and layer.crs() != project_crs):
-            tr = QgsCoordinateTransform(project_crs, layer.crs(),
-                                        QgsProject.instance())
-            box = tr.transformBoundingBox(rect)
+        box = layer_box(layer, rect, project_crs)
         req = QgsFeatureRequest().setFilterRect(box).setNoAttributes()
         flags = getattr(QgsFeatureRequest, "NoGeometry", None)
         if flags is not None:
